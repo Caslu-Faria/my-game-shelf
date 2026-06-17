@@ -9,6 +9,9 @@ import {
   type CreateLibraryGameRequest,
   type LibraryGameDto,
   type LibraryStatusDto,
+  type SteamImportResponse,
+  type SteamLoginTicketResponse,
+  type SteamStatusResponse,
   type UpdateLibraryGameRequest
 } from "@my-game-shelf/contracts";
 
@@ -22,46 +25,13 @@ type FormState = {
   notes: string;
 };
 
-const apiBaseUrl = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001").replace(/\/$/, "");
+type ApiState = "checking" | "connected" | "unauthenticated" | "error";
+type SteamLinkState = "unknown" | "checking" | "unlinked" | "linked";
+type SteamSyncState = "idle" | "syncing" | "success" | "error";
+type SteamBanner = { kind: "success" | "error"; message: string };
 
-const fallbackGames: LibraryGameDto[] = [
-  {
-    id: "local-hades",
-    userId: "local-user",
-    title: "Hades",
-    platform: "PC",
-    status: "jogando",
-    hoursPlayed: 18,
-    completionPercentage: 45,
-    notes: "Focus on mirror upgrades before another escape attempt.",
-    addedAt: "2026-01-01T12:00:00.000Z",
-    updatedAt: "2026-01-01T12:00:00.000Z"
-  },
-  {
-    id: "local-celeste",
-    userId: "local-user",
-    title: "Celeste",
-    platform: "Switch",
-    status: "finalizado",
-    hoursPlayed: 12,
-    completionPercentage: 100,
-    notes: "Main story complete. B-sides are optional backlog.",
-    addedAt: "2026-01-02T12:00:00.000Z",
-    updatedAt: "2026-01-02T12:00:00.000Z"
-  },
-  {
-    id: "local-disco-elysium",
-    userId: "local-user",
-    title: "Disco Elysium",
-    platform: "PC",
-    status: "backlog",
-    hoursPlayed: 0,
-    completionPercentage: 0,
-    notes: "Start after finishing current RPG.",
-    addedAt: "2026-01-03T12:00:00.000Z",
-    updatedAt: "2026-01-03T12:00:00.000Z"
-  }
-];
+const TOKEN_KEY = "mgs_token";
+const apiBaseUrl = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001").replace(/\/$/, "");
 
 const emptyForm: FormState = {
   title: "",
@@ -72,14 +42,6 @@ const emptyForm: FormState = {
   completionPercentage: "0",
   notes: ""
 };
-
-function createLocalId() {
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
-    return crypto.randomUUID();
-  }
-
-  return `local-${Date.now()}`;
-}
 
 function toFormState(game: LibraryGameDto): FormState {
   return {
@@ -105,51 +67,19 @@ function toPayload(form: FormState): CreateLibraryGameRequest {
   };
 }
 
-function createLocalGame(payload: CreateLibraryGameRequest): LibraryGameDto {
-  const now = new Date().toISOString();
-
-  return {
-    id: createLocalId(),
-    userId: "local-user",
-    title: payload.title.trim(),
-    platform: payload.platform?.trim() || "Unknown",
-    coverUrl: payload.coverUrl?.trim() || undefined,
-    status: payload.status ?? "backlog",
-    hoursPlayed: Math.max(0, Number(payload.hoursPlayed ?? 0)),
-    completionPercentage: Math.min(100, Math.max(0, Number(payload.completionPercentage ?? 0))),
-    notes: payload.notes?.trim() ?? "",
-    addedAt: now,
-    updatedAt: now
-  };
-}
-
-function applyLocalUpdate(game: LibraryGameDto, payload: UpdateLibraryGameRequest): LibraryGameDto {
-  const next = createLocalGame({
-    title: payload.title ?? game.title,
-    platform: payload.platform ?? game.platform,
-    coverUrl: payload.coverUrl ?? game.coverUrl,
-    status: payload.status ?? game.status,
-    hoursPlayed: payload.hoursPlayed ?? game.hoursPlayed,
-    completionPercentage: payload.completionPercentage ?? game.completionPercentage,
-    notes: payload.notes ?? game.notes
-  });
-
-  return {
-    ...next,
-    id: game.id,
-    userId: game.userId,
-    addedAt: game.addedAt
-  };
-}
-
-async function requestJson<T>(path: string, init?: RequestInit) {
+async function requestJson<T>(path: string, token: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${apiBaseUrl}${path}`, {
     ...init,
     headers: {
       "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
       ...init?.headers
     }
   });
+
+  if (response.status === 401) {
+    throw new Error("UNAUTHORIZED");
+  }
 
   if (!response.ok) {
     throw new Error(`Request failed with status ${response.status}.`);
@@ -162,61 +92,180 @@ async function requestJson<T>(path: string, init?: RequestInit) {
   return (await response.json()) as T;
 }
 
+async function postAuth(path: string, email: string, password: string): Promise<string> {
+  const response = await fetch(`${apiBaseUrl}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password })
+  });
+
+  const body = (await response.json()) as { token?: string; error?: string };
+
+  if (!response.ok || !body.token) {
+    throw new Error(body.error ?? "Authentication failed.");
+  }
+
+  return body.token;
+}
+
 export default function HomePage() {
-  const [games, setGames] = useState<LibraryGameDto[]>(fallbackGames);
+  const [token, setToken] = useState<string | null>(null);
+  const [authMode, setAuthMode] = useState<"login" | "register">("login");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authError, setAuthError] = useState("");
+
+  const [games, setGames] = useState<LibraryGameDto[]>([]);
   const [form, setForm] = useState<FormState>(emptyForm);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | LibraryStatusDto>("all");
-  const [apiState, setApiState] = useState<"checking" | "connected" | "local">("checking");
+  const [apiState, setApiState] = useState<ApiState>("checking");
 
+  const [steamLinkState, setSteamLinkState] = useState<SteamLinkState>("unknown");
+  const [steamSyncState, setSteamSyncState] = useState<SteamSyncState>("idle");
+  const [steamBanner, setSteamBanner] = useState<SteamBanner | null>(null);
+
+  // Hydrate token from localStorage on mount
   useEffect(() => {
+    const stored = localStorage.getItem(TOKEN_KEY);
+    if (stored) {
+      setToken(stored);
+    } else {
+      setApiState("unauthenticated");
+    }
+  }, []);
+
+  // Surface the result of the Steam OpenID redirect once, then clean the URL
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const steamParam = params.get("steam");
+
+    if (steamParam === "linked") {
+      setSteamBanner({ kind: "success", message: "Steam account linked successfully." });
+    } else if (steamParam === "error") {
+      const reason = params.get("reason") ?? "unknown_error";
+      setSteamBanner({ kind: "error", message: `Steam linking failed (${reason}).` });
+    }
+
+    if (steamParam) {
+      params.delete("steam");
+      params.delete("reason");
+      const next = params.toString();
+      window.history.replaceState({}, "", next ? `?${next}` : window.location.pathname);
+    }
+  }, []);
+
+  // Load games whenever token changes
+  useEffect(() => {
+    if (!token) return;
+
     let active = true;
+    loadGames(token, () => active);
 
-    requestJson<{ data: LibraryGameDto[] }>("/library/games")
+    return () => {
+      active = false;
+    };
+  }, [token]);
+
+  function loadGames(currentToken: string, isActive: () => boolean) {
+    requestJson<{ data: LibraryGameDto[] }>("/library/games", currentToken)
       .then((body) => {
-        if (!active) {
-          return;
-        }
-
+        if (!isActive()) return;
         setGames(body.data);
         setApiState("connected");
       })
-      .catch(() => {
-        if (active) {
-          setApiState("local");
+      .catch((err) => {
+        if (!isActive()) return;
+        if (err instanceof Error && err.message === "UNAUTHORIZED") {
+          localStorage.removeItem(TOKEN_KEY);
+          setToken(null);
+          setApiState("unauthenticated");
+        } else {
+          setApiState("error");
         }
+      });
+  }
+
+  // Check Steam link status whenever token changes -- failures here are isolated
+  // from apiState/games so a Steam outage never blocks the shelf.
+  useEffect(() => {
+    if (!token) return;
+
+    let active = true;
+    setSteamLinkState("checking");
+
+    requestJson<SteamStatusResponse>("/integrations/steam/status", token)
+      .then((status) => {
+        if (!active) return;
+        setSteamLinkState(status.linked ? "linked" : "unlinked");
+      })
+      .catch(() => {
+        if (!active) return;
+        setSteamLinkState("unknown");
       });
 
     return () => {
       active = false;
     };
-  }, []);
+  }, [token]);
+
+  async function handleConnectSteam() {
+    if (!token) return;
+
+    try {
+      const { loginUrl } = await requestJson<SteamLoginTicketResponse>("/integrations/steam/login-ticket", token, {
+        method: "POST"
+      });
+      window.location.href = loginUrl;
+    } catch (err) {
+      setSteamBanner({
+        kind: "error",
+        message: err instanceof Error ? err.message : "Could not start Steam login."
+      });
+    }
+  }
+
+  async function handleSyncSteam() {
+    if (!token) return;
+
+    setSteamSyncState("syncing");
+    setSteamBanner(null);
+
+    try {
+      const result = await requestJson<SteamImportResponse>("/integrations/steam/import", token, {
+        method: "POST"
+      });
+      setSteamSyncState("success");
+      setSteamBanner({
+        kind: "success",
+        message: `Synced from Steam: ${result.imported} imported, ${result.skipped} already in your library.`
+      });
+      loadGames(token, () => true);
+    } catch (err) {
+      setSteamSyncState("error");
+      setSteamBanner({
+        kind: "error",
+        message: err instanceof Error ? err.message : "Steam sync failed."
+      });
+    }
+  }
 
   const filteredGames = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase();
-
     return games.filter((game) => {
       const matchesStatus = statusFilter === "all" || game.status === statusFilter;
       const matchesQuery =
         !normalizedQuery ||
         game.title.toLowerCase().includes(normalizedQuery) ||
         game.platform.toLowerCase().includes(normalizedQuery);
-
       return matchesStatus && matchesQuery;
     });
   }, [games, query, statusFilter]);
 
   const totals = useMemo(() => {
-    const statusTotals = Object.fromEntries(userGameStatuses.map((status) => [status, 0])) as Record<
-      LibraryStatusDto,
-      number
-    >;
-
-    for (const game of games) {
-      statusTotals[game.status] += 1;
-    }
-
+    const statusTotals = Object.fromEntries(userGameStatuses.map((s) => [s, 0])) as Record<LibraryStatusDto, number>;
+    for (const game of games) statusTotals[game.status] += 1;
     return {
       games: games.length,
       hours: games.reduce((sum, game) => sum + game.hoursPlayed, 0),
@@ -225,39 +274,49 @@ export default function HomePage() {
     };
   }, [games]);
 
+  async function handleAuth(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setAuthError("");
+
+    try {
+      const path = authMode === "register" ? "/auth/register" : "/auth/login";
+      const newToken = await postAuth(path, authEmail, authPassword);
+      localStorage.setItem(TOKEN_KEY, newToken);
+      setToken(newToken);
+      setApiState("checking");
+      setAuthEmail("");
+      setAuthPassword("");
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Authentication failed.");
+    }
+  }
+
+  function handleLogout() {
+    localStorage.removeItem(TOKEN_KEY);
+    setToken(null);
+    setGames([]);
+    setApiState("unauthenticated");
+  }
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!token) return;
 
     const payload = toPayload(form);
-
-    if (!payload.title.trim()) {
-      return;
-    }
+    if (!payload.title.trim()) return;
 
     if (editingId) {
-      try {
-        const body = await requestJson<{ data: LibraryGameDto }>(`/library/games/${editingId}`, {
-          method: "PATCH",
-          body: JSON.stringify(payload)
-        });
-        setGames((current) => current.map((game) => (game.id === editingId ? body.data : game)));
-        setApiState("connected");
-      } catch {
-        setGames((current) => current.map((game) => (game.id === editingId ? applyLocalUpdate(game, payload) : game)));
-        setApiState("local");
-      }
+      const body = await requestJson<{ data: LibraryGameDto }>(`/library/games/${editingId}`, token, {
+        method: "PATCH",
+        body: JSON.stringify(payload)
+      });
+      setGames((current) => current.map((game) => (game.id === editingId ? body.data : game)));
     } else {
-      try {
-        const body = await requestJson<{ data: LibraryGameDto }>("/library/games", {
-          method: "POST",
-          body: JSON.stringify(payload)
-        });
-        setGames((current) => [body.data, ...current]);
-        setApiState("connected");
-      } catch {
-        setGames((current) => [createLocalGame(payload), ...current]);
-        setApiState("local");
-      }
+      const body = await requestJson<{ data: LibraryGameDto }>("/library/games", token, {
+        method: "POST",
+        body: JSON.stringify(payload)
+      });
+      setGames((current) => [body.data, ...current]);
     }
 
     setForm(emptyForm);
@@ -270,19 +329,85 @@ export default function HomePage() {
   }
 
   async function handleDelete(id: string) {
-    try {
-      await requestJson<null>(`/library/games/${id}`, { method: "DELETE" });
-      setApiState("connected");
-    } catch {
-      setApiState("local");
-    }
-
+    if (!token) return;
+    await requestJson<null>(`/library/games/${id}`, token, { method: "DELETE" });
     setGames((current) => current.filter((game) => game.id !== id));
-
     if (editingId === id) {
       setEditingId(null);
       setForm(emptyForm);
     }
+  }
+
+  if (apiState === "unauthenticated" || (!token && apiState !== "checking")) {
+    return (
+      <main className="app-shell">
+        <section className="library-header" aria-labelledby="library-title">
+          <div>
+            <p className="eyebrow">My Game Shelf</p>
+            <h1 id="library-title">Sign in</h1>
+          </div>
+        </section>
+
+        <form className="game-form" style={{ maxWidth: 400 }} onSubmit={handleAuth}>
+          <div className="form-header">
+            <h2>{authMode === "login" ? "Log in" : "Create account"}</h2>
+          </div>
+
+          <label>
+            Email
+            <input
+              type="email"
+              value={authEmail}
+              onChange={(e) => setAuthEmail(e.target.value)}
+              placeholder="you@example.com"
+              required
+            />
+          </label>
+
+          <label>
+            Password
+            <input
+              type="password"
+              value={authPassword}
+              onChange={(e) => setAuthPassword(e.target.value)}
+              placeholder={authMode === "register" ? "At least 8 characters" : ""}
+              required
+            />
+          </label>
+
+          {authError ? <p style={{ color: "var(--color-danger, #e53e3e)" }}>{authError}</p> : null}
+
+          <button type="submit" className="button button-primary">
+            {authMode === "login" ? "Log in" : "Create account"}
+          </button>
+
+          <button
+            type="button"
+            className="button button-ghost"
+            onClick={() => {
+              setAuthMode(authMode === "login" ? "register" : "login");
+              setAuthError("");
+            }}
+          >
+            {authMode === "login" ? "No account? Register" : "Have an account? Log in"}
+          </button>
+        </form>
+      </main>
+    );
+  }
+
+  if (apiState === "checking") {
+    return (
+      <main className="app-shell">
+        <section className="library-header" aria-labelledby="library-title">
+          <div>
+            <p className="eyebrow">My Game Shelf</p>
+            <h1 id="library-title">Library</h1>
+          </div>
+          <div className="sync-pill sync-pill--checking">Loading…</div>
+        </section>
+      </main>
+    );
   }
 
   return (
@@ -292,10 +417,49 @@ export default function HomePage() {
           <p className="eyebrow">My Game Shelf</p>
           <h1 id="library-title">Library</h1>
         </div>
-        <div className={`sync-pill sync-pill--${apiState}`}>
-          {apiState === "checking" ? "Checking API" : apiState === "connected" ? "API connected" : "Local mode"}
+        <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+          <div className={`sync-pill sync-pill--${apiState}`}>
+            {apiState === "connected" ? "Connected" : "Error"}
+          </div>
+          {steamLinkState === "linked" ? (
+            <button
+              type="button"
+              className="button button-ghost"
+              onClick={handleSyncSteam}
+              disabled={steamSyncState === "syncing"}
+            >
+              {steamSyncState === "syncing" ? "Syncing…" : "Sync Steam"}
+            </button>
+          ) : steamLinkState === "unlinked" ? (
+            <button type="button" className="button button-ghost" onClick={handleConnectSteam}>
+              Connect Steam
+            </button>
+          ) : null}
+          <button type="button" className="button button-ghost" onClick={handleLogout}>
+            Log out
+          </button>
         </div>
       </section>
+
+      {steamBanner ? (
+        <section
+          role="status"
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            padding: "0.75rem 1rem",
+            borderRadius: "0.5rem",
+            background: steamBanner.kind === "success" ? "var(--color-success-bg, #e6fffa)" : "var(--color-danger-bg, #fff5f5)",
+            color: steamBanner.kind === "success" ? "var(--color-success, #2f855a)" : "var(--color-danger, #e53e3e)"
+          }}
+        >
+          <span>{steamBanner.message}</span>
+          <button type="button" className="button button-ghost" onClick={() => setSteamBanner(null)}>
+            Dismiss
+          </button>
+        </section>
+      ) : null}
 
       <section className="stats-grid" aria-label="Library totals">
         <div className="stat-box">

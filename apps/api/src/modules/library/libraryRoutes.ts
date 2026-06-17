@@ -8,14 +8,13 @@ import type {
 } from "@my-game-shelf/contracts";
 
 import { LibraryRepository } from "./libraryRepository.ts";
+import { AuthError, extractUserId } from "../auth/authMiddleware.ts";
 
 type JsonBody = Record<string, unknown>;
 
-const repository = new LibraryRepository();
-
 function sendJson(response: ServerResponse, statusCode: number, body: unknown) {
   response.writeHead(statusCode, {
-    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Headers": "Content-Type,Authorization",
     "Access-Control-Allow-Methods": "GET,POST,PATCH,DELETE,OPTIONS",
     "Access-Control-Allow-Origin": "*",
     "Content-Type": "application/json"
@@ -25,7 +24,7 @@ function sendJson(response: ServerResponse, statusCode: number, body: unknown) {
 
 function sendNoContent(response: ServerResponse) {
   response.writeHead(204, {
-    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Headers": "Content-Type,Authorization",
     "Access-Control-Allow-Methods": "GET,POST,PATCH,DELETE,OPTIONS",
     "Access-Control-Allow-Origin": "*"
   });
@@ -63,9 +62,16 @@ function getLibraryGameId(pathname: string) {
   return match?.[1] ? decodeURIComponent(match[1]) : null;
 }
 
-async function handleLibraryGames(request: IncomingMessage, response: ServerResponse, pathname: string) {
+async function handleLibraryGames(
+  request: IncomingMessage,
+  response: ServerResponse,
+  pathname: string,
+  userId: string
+) {
+  const repository = new LibraryRepository(userId);
+
   if (request.method === "GET" && pathname === "/library/games") {
-    const body: LibraryGameListResponse = { data: repository.list() };
+    const body: LibraryGameListResponse = { data: await repository.list() };
     sendJson(response, 200, body);
     return;
   }
@@ -78,7 +84,7 @@ async function handleLibraryGames(request: IncomingMessage, response: ServerResp
       return;
     }
 
-    const created = repository.create(body as CreateLibraryGameRequest);
+    const created = await repository.create(body as CreateLibraryGameRequest);
 
     if (!created.valid) {
       sendJson(response, 400, { error: created.error });
@@ -98,7 +104,7 @@ async function handleLibraryGames(request: IncomingMessage, response: ServerResp
   }
 
   if (request.method === "GET") {
-    const game = repository.get(gameId);
+    const game = await repository.get(gameId);
 
     if (!game) {
       sendJson(response, 404, { error: "Game was not found." });
@@ -118,7 +124,7 @@ async function handleLibraryGames(request: IncomingMessage, response: ServerResp
       return;
     }
 
-    const updated = repository.update(gameId, body as UpdateLibraryGameRequest);
+    const updated = await repository.update(gameId, body as UpdateLibraryGameRequest);
 
     if (!updated.valid) {
       sendJson(response, updated.error === "Game was not found." ? 404 : 400, { error: updated.error });
@@ -131,7 +137,7 @@ async function handleLibraryGames(request: IncomingMessage, response: ServerResp
   }
 
   if (request.method === "DELETE") {
-    if (!repository.delete(gameId)) {
+    if (!await repository.delete(gameId)) {
       sendJson(response, 404, { error: "Game was not found." });
       return;
     }
@@ -143,7 +149,17 @@ async function handleLibraryGames(request: IncomingMessage, response: ServerResp
   sendJson(response, 405, { error: "Method is not allowed." });
 }
 
-export function createApiServer() {
+type RouteHandlers = {
+  handleSteamImport: (request: IncomingMessage, response: ServerResponse, userId: string) => Promise<void>;
+  handleSteamLoginTicket: (request: IncomingMessage, response: ServerResponse, userId: string) => Promise<void>;
+  handleSteamLogin: (request: IncomingMessage, response: ServerResponse) => Promise<void>;
+  handleSteamCallback: (request: IncomingMessage, response: ServerResponse) => Promise<void>;
+  handleSteamStatus: (request: IncomingMessage, response: ServerResponse, userId: string) => Promise<void>;
+  handleRegister: (request: IncomingMessage, response: ServerResponse) => Promise<void>;
+  handleLogin: (request: IncomingMessage, response: ServerResponse) => Promise<void>;
+};
+
+export function createApiServer(handlers: RouteHandlers) {
   return createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", "http://localhost");
 
@@ -158,14 +174,73 @@ export function createApiServer() {
         return;
       }
 
+      if (request.method === "POST" && url.pathname === "/auth/register") {
+        await handlers.handleRegister(request, response);
+        return;
+      }
+
+      if (request.method === "POST" && url.pathname === "/auth/login") {
+        await handlers.handleLogin(request, response);
+        return;
+      }
+
+      if (request.method === "GET" && url.pathname === "/integrations/steam/login") {
+        await handlers.handleSteamLogin(request, response);
+        return;
+      }
+
+      if (request.method === "GET" && url.pathname === "/integrations/steam/callback") {
+        await handlers.handleSteamCallback(request, response);
+        return;
+      }
+
+      // All routes below require authentication
+      let userId: string;
+      try {
+        userId = extractUserId(request);
+      } catch (err) {
+        if (err instanceof AuthError) {
+          sendJson(response, 401, { error: err.message });
+          return;
+        }
+        throw err;
+      }
+
       if (url.pathname === "/library/games" || url.pathname.startsWith("/library/games/")) {
-        await handleLibraryGames(request, response, url.pathname);
+        await handleLibraryGames(request, response, url.pathname, userId);
+        return;
+      }
+
+      if (request.method === "POST" && url.pathname === "/integrations/steam/import") {
+        await handlers.handleSteamImport(request, response, userId);
+        return;
+      }
+
+      if (request.method === "POST" && url.pathname === "/integrations/steam/login-ticket") {
+        await handlers.handleSteamLoginTicket(request, response, userId);
+        return;
+      }
+
+      if (request.method === "GET" && url.pathname === "/integrations/steam/status") {
+        await handlers.handleSteamStatus(request, response, userId);
         return;
       }
 
       sendJson(response, 404, {
         error: "Route was not found.",
-        routes: ["GET /health", "GET /library/games", "POST /library/games", "GET/PATCH/DELETE /library/games/:id"]
+        routes: [
+          "GET /health",
+          "POST /auth/register",
+          "POST /auth/login",
+          "GET /library/games",
+          "POST /library/games",
+          "GET/PATCH/DELETE /library/games/:id",
+          "POST /integrations/steam/import",
+          "POST /integrations/steam/login-ticket",
+          "GET /integrations/steam/login",
+          "GET /integrations/steam/callback",
+          "GET /integrations/steam/status"
+        ]
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Unexpected server error.";

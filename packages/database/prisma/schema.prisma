@@ -1,0 +1,41 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+// Change provider to "postgresql" for production and re-run db:generate + db:migrate:prod
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           String     @id
+  email        String     @unique
+  passwordHash String
+  steamId      String?    @unique
+  createdAt    DateTime
+
+  games UserGame[]
+
+  @@map("users")
+}
+
+model UserGame {
+  id                   String   @id
+  userId               String
+  user                 User     @relation(fields: [userId], references: [id])
+  title                String
+  platform             String
+  coverUrl             String?
+  status               String
+  hoursPlayed          Float
+  completionPercentage Int
+  notes                String
+  steamAppId           Int?
+  addedAt              DateTime
+  updatedAt            DateTime
+
+  @@unique([userId, steamAppId])
+  @@index([userId])
+  @@map("user_games")
+}

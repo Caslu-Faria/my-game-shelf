@@ -2,9 +2,26 @@
   "name": "@my-game-shelf/database",
   "version": "0.1.0",
   "private": true,
+  "type": "module",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
   "scripts": {
-    "build": "node -e \"console.log('database package has no build step yet')\"",
+    "db:generate": "prisma generate --schema=./prisma/schema.prisma",
+    "db:push": "prisma db push --schema=./prisma/schema.prisma --accept-data-loss",
+    "db:migrate": "prisma migrate dev --schema=./prisma/schema.prisma",
+    "db:migrate:prod": "prisma migrate deploy --schema=./prisma/schema.prisma",
+    "db:studio": "prisma studio --schema=./prisma/schema.prisma",
+    "build": "tsc --project tsconfig.json",
     "lint": "node -e \"console.log('lint not configured yet')\"",
-    "typecheck": "node -e \"console.log('database package has no typecheck step yet')\""
+    "typecheck": "tsc --project tsconfig.json"
+  },
+  "dependencies": {
+    "@my-game-shelf/domain": "0.1.0",
+    "@prisma/client": "^6.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "prisma": "^6.0.0",
+    "typescript": "^5.8.0"
   }
 }

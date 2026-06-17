@@ -19,7 +19,9 @@
       "@my-game-shelf/domain": ["packages/domain/src/index.ts"],
       "@my-game-shelf/domain/*": ["packages/domain/src/*"],
       "@my-game-shelf/ui": ["packages/ui/src/index.tsx"],
-      "@my-game-shelf/ui/*": ["packages/ui/src/*"]
+      "@my-game-shelf/ui/*": ["packages/ui/src/*"],
+      "@my-game-shelf/database": ["packages/database/src/index.ts"],
+      "@my-game-shelf/database/*": ["packages/database/src/*"]
     }
   }
 }

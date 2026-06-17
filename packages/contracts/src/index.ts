@@ -35,3 +35,31 @@ export type LibraryGameResponse = {
 export type ApiErrorResponse = {
   error: string;
 };
+
+export type SteamImportResponse = {
+  imported: number;
+  skipped: number;
+};
+
+export type SteamLoginTicketResponse = {
+  loginUrl: string;
+};
+
+export type SteamStatusResponse = {
+  linked: boolean;
+  steamId?: string;
+};
+
+export type AuthRegisterRequest = {
+  email: string;
+  password: string;
+};
+
+export type AuthLoginRequest = {
+  email: string;
+  password: string;
+};
+
+export type AuthResponse = {
+  token: string;
+};

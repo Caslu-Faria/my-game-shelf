@@ -19,6 +19,7 @@ export type UserGame = {
   hoursPlayed: number;
   completionPercentage: number;
   notes: string;
+  steamAppId?: number;
   addedAt: string;
   updatedAt: string;
 };
@@ -31,6 +32,7 @@ export type CreateUserGameInput = {
   hoursPlayed?: number;
   completionPercentage?: number;
   notes?: string;
+  steamAppId?: number;
 };
 
 export type UpdateUserGameInput = Partial<CreateUserGameInput>;
@@ -149,6 +151,7 @@ export function createUserGame(params: {
       id: params.id,
       userId: params.userId,
       ...validation.value,
+      steamAppId: params.input.steamAppId,
       addedAt: params.now,
       updatedAt: params.now
     } satisfies UserGame
